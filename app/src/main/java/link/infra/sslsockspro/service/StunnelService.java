@@ -62,6 +62,7 @@ import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -99,7 +100,19 @@ public class StunnelService extends Service {
 
     private static final MutableLiveData<String> logDataPrivate = new MutableLiveData<>();
     public static final LiveData<String> logData = logDataPrivate;
-    private String currLogValue = "";
+    // Log lines kept in memory for the Log tab. Previously the whole stunnel log was
+    // accumulated in one ever-growing String, which after days of heavy traffic exhausted
+    // memory and killed the process. Keep only the last MAX_LOG_LINES lines.
+    private static final int MAX_LOG_LINES = 2000;
+    private static final long LOG_POST_INTERVAL_MS = 300;
+    private final ArrayDeque<String> logLines = new ArrayDeque<>();
+    private boolean logDirty = false;
+
+    // periodic memory / resource snapshot while the tunnel is running
+    private static final long MEM_STATS_INTERVAL_MS = 10 * 60 * 1000;
+    private Timer memStatsTimer;
+    private long tunnelStartTime;
+    private long lastLogPost = 0;
 
     private static final long STREAM_READER_DELAY = 200;
 
@@ -113,6 +126,8 @@ public class StunnelService extends Service {
         privateIsRunning.postValue(false);
         runningBool = false;
         Context context = getApplicationContext();
+        DiagLog.log(context, "service onCreate (stunnel thread "
+                + (stunnelThreadCreated ? "already running" : "starting") + ")");
         createDummyConfig(context);
         setupDummyConfig(context);
         configFullPath = context.getFilesDir().getAbsolutePath() + "/" + SERVICE_DIR + "/" + CONFIG;
@@ -177,6 +192,15 @@ public class StunnelService extends Service {
         String logFullPath = context.getFilesDir().getAbsoluteFile() + "/" + APP_LOG;
         File log = new File(logFullPath);
         clearLog();
+        DiagLog.log(context, "tunnel started, profile #" + ProfileDB.getPosition());
+        // show recent lifecycle history (previous starts, stops, process kills) in the Log tab
+        for (String line : DiagLog.tail(context, 50).split("\n")) {
+            if (!line.isEmpty()) {
+                appendLog(line);
+            }
+        }
+        flushLog();
+        startMemStats();
         TimerTask task = new TimerTask() {
             public void run() {
                 try {
@@ -194,7 +218,104 @@ public class StunnelService extends Service {
         }
     }
 
+    @Override
+    public void onTrimMemory(int level) {
+        // UI_HIDDEN is sent every time the user leaves the app, it is not memory pressure
+        if (level != TRIM_MEMORY_UI_HIDDEN) {
+            DiagLog.log(getApplicationContext(), "onTrimMemory level=" + level
+                    + " javaHeapUsed=" + usedHeapKb() + "kB");
+        }
+        super.onTrimMemory(level);
+    }
+
+    @Override
+    public void onLowMemory() {
+        DiagLog.log(getApplicationContext(), "onLowMemory javaHeapUsed=" + usedHeapKb() + "kB");
+        super.onLowMemory();
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        DiagLog.log(getApplicationContext(), "task removed from recents, service keeps running");
+        super.onTaskRemoved(rootIntent);
+    }
+
+    private static long usedHeapKb() {
+        Runtime rt = Runtime.getRuntime();
+        return (rt.totalMemory() - rt.freeMemory()) / 1024;
+    }
+
+    private synchronized void startMemStats() {
+        stopMemStats();
+        tunnelStartTime = System.currentTimeMillis();
+        logMemStats();
+        memStatsTimer = new Timer("mem-stats", true);
+        memStatsTimer.schedule(new TimerTask() {
+            public void run() {
+                logMemStats();
+            }
+        }, MEM_STATS_INTERVAL_MS, MEM_STATS_INTERVAL_MS);
+    }
+
+    private synchronized void stopMemStats() {
+        if (memStatsTimer != null) {
+            memStatsTimer.cancel();
+            memStatsTimer = null;
+        }
+    }
+
+    /**
+     * Logs a resource snapshot: Java heap (app UI/log buffers), native heap and RSS/PSS
+     * (stunnel + OpenSSL), threads and open file descriptors (leaked connections), and the
+     * size of the stunnel log file. Shown live in the Log tab and stored in diag.log.
+     */
+    private void logMemStats() {
+        try {
+            Runtime rt = Runtime.getRuntime();
+            long javaUsed = (rt.totalMemory() - rt.freeMemory()) / 1024;
+            long javaMax = rt.maxMemory() / 1024;
+            long nativeAlloc = android.os.Debug.getNativeHeapAllocatedSize() / 1024;
+            long pss = android.os.Debug.getPss();
+            String rss = "?";
+            String threads = "?";
+            try (java.io.BufferedReader r = new java.io.BufferedReader(
+                    new java.io.FileReader("/proc/self/status"))) {
+                String l;
+                while ((l = r.readLine()) != null) {
+                    if (l.startsWith("VmRSS:")) {
+                        rss = l.substring(6).trim().replace(" kB", "");
+                    } else if (l.startsWith("Threads:")) {
+                        threads = l.substring(8).trim();
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+            String[] fds = new File("/proc/self/fd").list();
+            long logFileKb = new File(getFilesDir(), APP_LOG).length() / 1024;
+            long uptimeMin = (System.currentTimeMillis() - tunnelStartTime) / 60000;
+            int lines;
+            synchronized (this) {
+                lines = logLines.size();
+            }
+            String msg = "mem: uptime=" + uptimeMin + "min"
+                    + " javaHeap=" + javaUsed / 1024 + "/" + javaMax / 1024 + "MB"
+                    + " nativeHeap=" + nativeAlloc / 1024 + "MB"
+                    + " pss=" + pss / 1024 + "MB"
+                    + " rss=" + (rss.equals("?") ? "?" : (Long.parseLong(rss) / 1024) + "MB")
+                    + " threads=" + threads
+                    + " fds=" + (fds != null ? fds.length : -1)
+                    + " stunnelLogFile=" + logFileKb + "kB"
+                    + " logLines=" + lines;
+            appendLog(DiagLog.log(getApplicationContext(), msg));
+            flushLog();
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to collect memory stats", e);
+        }
+    }
+
     public void onDestroy() {
+        stopMemStats();
+        DiagLog.log(getApplicationContext(), "service onDestroy (tunnel stopped)");
         setupDummyConfig(getApplicationContext());
         reloadStunnel();
         privateIsRunning.postValue(false);
@@ -236,12 +357,14 @@ public class StunnelService extends Service {
                         if ((line = in.readUtf8Line()) != null) {
                             context.appendLog(line);
                         } else {
+                            context.flushLog();
                             Thread.sleep(20);
                         }
                     }
                     while ((line = in.readUtf8Line()) != null) {
                         context.appendLog(line);
                     }
+                    context.flushLog();
                 } catch (InterruptedException | IOException e) {
                     if (e instanceof InterruptedIOException) {
                         // This is fine, it quit
@@ -254,14 +377,36 @@ public class StunnelService extends Service {
         streamReader.start();
     }
 
-    public void appendLog(String value) {
-        currLogValue += value + "\n";
-        logDataPrivate.postValue(currLogValue);
+    public synchronized void appendLog(String value) {
+        logLines.addLast(value);
+        while (logLines.size() > MAX_LOG_LINES) {
+            logLines.removeFirst();
+        }
+        logDirty = true;
+        if (System.currentTimeMillis() - lastLogPost >= LOG_POST_INTERVAL_MS) {
+            flushLog();
+        }
     }
 
-    public void clearLog() {
-        currLogValue = "";
-        logDataPrivate.postValue(currLogValue);
+    /** Publishes the buffered log lines to the UI if anything changed since the last post. */
+    public synchronized void flushLog() {
+        if (!logDirty) {
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String line : logLines) {
+            sb.append(line).append('\n');
+        }
+        logDataPrivate.postValue(sb.toString());
+        logDirty = false;
+        lastLogPost = System.currentTimeMillis();
+    }
+
+    public synchronized void clearLog() {
+        logLines.clear();
+        logDirty = false;
+        lastLogPost = System.currentTimeMillis();
+        logDataPrivate.postValue("");
     }
 
     /**
@@ -306,7 +451,9 @@ public class StunnelService extends Service {
                     .replaceAll("[\\s]*" + KEY_ST_OVPN_RUN + "[\\s]*=[\\s]*([a-zA-Z0-9_-]+)[\\s]*","");
             // add lines related to writing the log file
             String logConfig =
-                    "debug = 7" + "\n" +
+                    // 5 = notice: connections and errors; 7 (debug) produced dozens of lines
+                    // per connection and contributed to the memory exhaustion
+                    "debug = 5" + "\n" +
                     "log = append" + "\n" +
                     "output = " + context.getFilesDir().getPath() + "/" + APP_LOG + "\n";
             out.writeUtf8(logConfig + stunnelConfig);
@@ -348,7 +495,7 @@ public class StunnelService extends Service {
             out.writeUtf8(
                     "output =" + context.getFilesDir().getPath() + "/" + APP_LOG + "\n" +
                             "log = " + logPolicy + "\n" +
-                            "debug = 7\n" +
+                            "debug = 5\n" +
                             "foreground = yes\n" +
                             "client = yes\n" +
                             "[offline_proxy_tunnel]\n" +

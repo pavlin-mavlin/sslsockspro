@@ -114,6 +114,7 @@ import link.infra.sslsockspro.gui.fragments.LogFragment;
 import link.infra.sslsockspro.gui.fragments.ProfileEditActivity;
 import link.infra.sslsockspro.gui.fragments.ProfileFragment;
 import link.infra.sslsockspro.gui.fragments.ProfileRecyclerViewAdapter;
+import link.infra.sslsockspro.service.DiagLog;
 import link.infra.sslsockspro.service.StunnelService;
 import okio.BufferedSink;
 import okio.BufferedSource;
@@ -190,9 +191,13 @@ public class MainActivity extends AppCompatActivity
 
         prefs = PreferenceManager.getDefaultSharedPreferences(this);
         prefsEditor = prefs.edit();
-        prefs.getInt(LAST_SELECTED_PROFILE,-1);
 //        ProfileDB.setLastSelectedPosition(prefs.getInt(LAST_SELECTED_PROFILE,-1));
         ProfileDB.setPosition(prefs.getInt(LAST_SELECTED_PROFILE,-1));
+        DiagLog.recordExitReasons(getApplicationContext());
+        DiagLog.log(getApplicationContext(), "app started, profiles=" + ProfileDB.getSize()
+                + " savedSelection=" + ProfileDB.getPosition()
+                + " tunnelRunning=" + StunnelService.isRunningBool());
+        ensureValidProfileSelection();
 
         viewPager.registerOnPageChangeCallback(new ViewPager2.OnPageChangeCallback() {
             @Override
@@ -352,6 +357,7 @@ public class MainActivity extends AppCompatActivity
         StunnelService.checkStatus(this);
         if (profilesFragment != null) {
             loadDatabase();
+            ensureValidProfileSelection();
             Objects.requireNonNull(profilesFragment.get().getRecyclerView().getAdapter()).notifyDataSetChanged();
             profilesFragment.get().updateView();
         }
@@ -406,6 +412,7 @@ public class MainActivity extends AppCompatActivity
                     profilesFragment.get().updateView();
                     ProfileDB.setPosition(0);
                 }
+                ensureValidProfileSelection();
                 Objects.requireNonNull(profilesFragment.get().getRecyclerView().getAdapter()).notifyItemInserted(ProfileDB.getSize()-1);
             }
         }
@@ -442,8 +449,35 @@ public class MainActivity extends AppCompatActivity
         }
     }
 
+    /**
+     * Makes sure the selected profile index points to an existing profile and is persisted.
+     * Previously an automatically selected profile (e.g. the first one added) was kept only
+     * in memory, so after the process was killed the selection was restored as -1 and the
+     * service could never be started.
+     */
+    private void ensureValidProfileSelection() {
+        int size = ProfileDB.getSize();
+        int pos = ProfileDB.getPosition();
+        if (size == 0) {
+            pos = -1;
+        } else if (pos < 0 || pos >= size) {
+            DiagLog.log(getApplicationContext(), "invalid profile selection " + pos
+                    + " (profiles=" + size + "), selecting profile #0");
+            pos = 0;
+        }
+        ProfileDB.setPosition(pos);
+        if (prefsEditor != null && prefs.getInt(LAST_SELECTED_PROFILE, -1) != pos) {
+            prefsEditor.putInt(LAST_SELECTED_PROFILE, pos);
+            prefsEditor.apply();
+        }
+    }
+
     public void onServiceStart() {
+        ensureValidProfileSelection();
         if (ProfileDB.getPosition() == -1) {
+            // nothing to start: do not leave the UI stuck in the "starting" state
+            DiagLog.log(getApplicationContext(), "start requested but no profile is selected");
+            togglePrivate.postValue(false);
             return;
         }
         StunnelService.start(getApplicationContext());
@@ -597,6 +631,7 @@ public class MainActivity extends AppCompatActivity
                                 profilesFragment.get().updateView();
                                 ProfileDB.setPosition(0);
                             }
+                            ensureValidProfileSelection();
                             Objects.requireNonNull(profilesFragment.get().getRecyclerView().getAdapter()).notifyItemInserted(ProfileDB.getSize()-1);
                             Toast.makeText(this, R.string.action_profile_added, Toast.LENGTH_SHORT).show();
                         } catch (IOException e) {
