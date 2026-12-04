@@ -20,10 +20,16 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
+import static link.infra.sslsockspro.Constants.LOG_LEVEL_DEFAULT;
+import static link.infra.sslsockspro.Constants.LOG_LEVEL_MAX;
+import static link.infra.sslsockspro.Constants.LOG_LEVEL_MIN;
+import static link.infra.sslsockspro.Constants.PREF_LOG_LEVEL;
+
 /**
  * Small persistent diagnostics log for the app / service lifecycle.
  * Lines use the same "yyyy.MM.dd HH:mm:ss LOGn[...]: " format as stunnel, so they are shown
- * (and filtered by level) in the Log tab together with stunnel output.
+ * (and filtered by level) in the Log tab together with stunnel output. Messages above the
+ * log level chosen in the Log tab are not written at all.
  * The file is kept in the app-specific external files dir (readable with
  * "adb pull /sdcard/Android/data/link.infra.sslsockspro/files/diag.log") and rotated by size.
  */
@@ -32,6 +38,12 @@ public final class DiagLog {
     private static final String FILE_NAME = "diag.log";
     private static final long MAX_FILE_SIZE = 512 * 1024;
     private static final String PREF_LAST_EXIT_TS = "diag_last_exit_timestamp";
+
+    // stunnel / syslog levels used for diagnostic messages
+    public static final int ERROR = 3;
+    public static final int WARNING = 4;
+    public static final int NOTICE = 5;
+    public static final int INFO = 6;
 
     private DiagLog() {}
 
@@ -47,14 +59,40 @@ public final class DiagLog {
         return new SimpleDateFormat("yyyy.MM.dd HH:mm:ss", Locale.US).format(new Date(time));
     }
 
-    private static String format(long time, String msg) {
-        return time(time) + " LOG5[diag]: " + msg;
+    private static String format(long time, int level, String msg) {
+        return time(time) + " LOG" + level + "[diag]: " + msg;
     }
 
-    /** @return the formatted log line */
-    public static synchronized String log(Context context, String msg) {
+    /**
+     * @return the log level chosen in the Log tab (3 = errors .. 7 = debug). It is used both
+     * as stunnel's "debug" option and as the threshold for diagnostic messages.
+     */
+    public static int getLevel(Context context) {
+        int level = PreferenceManager.getDefaultSharedPreferences(context)
+                .getInt(PREF_LOG_LEVEL, LOG_LEVEL_DEFAULT);
+        return Math.max(LOG_LEVEL_MIN, Math.min(LOG_LEVEL_MAX, level));
+    }
+
+    public static void setLevel(Context context, int level) {
+        PreferenceManager.getDefaultSharedPreferences(context).edit()
+                .putInt(PREF_LOG_LEVEL, level).apply();
+    }
+
+    /** @return true if messages of the given level are logged at the current log level */
+    public static boolean isLoggable(Context context, int level) {
+        return context == null || level <= getLevel(context);
+    }
+
+    /**
+     * Writes a message to diag.log if its level is enabled by the current log level.
+     * @return the formatted log line, or null if the level is disabled
+     */
+    public static synchronized String log(Context context, int level, String msg) {
+        if (!isLoggable(context, level)) {
+            return null;
+        }
         Log.i(TAG, msg);
-        String line = format(System.currentTimeMillis(), msg);
+        String line = format(System.currentTimeMillis(), level, msg);
         if (context == null) {
             return line;
         }
@@ -127,7 +165,9 @@ public final class DiagLog {
                     continue;
                 }
                 newest = Math.max(newest, info.getTimestamp());
-                log(context, "previous process exit at "
+                // abnormal terminations are warnings, normal ones (user stop, update) only notices
+                log(context, isAbnormalExit(info.getReason()) ? WARNING : NOTICE,
+                        "previous process exit at "
                         + time(info.getTimestamp())
                         + ": reason=" + reasonName(info.getReason())
                         + " status=" + info.getStatus()
@@ -141,6 +181,22 @@ public final class DiagLog {
             }
         } catch (Exception e) {
             Log.e(TAG, "Failed to read process exit reasons", e);
+        }
+    }
+
+    private static boolean isAbnormalExit(int reason) {
+        switch (reason) {
+            case 2:  // SIGNALED
+            case 3:  // LOW_MEMORY
+            case 4:  // CRASH
+            case 5:  // CRASH_NATIVE
+            case 6:  // ANR
+            case 7:  // INITIALIZATION_FAILURE
+            case 9:  // EXCESSIVE_RESOURCE_USAGE
+            case 12: // DEPENDENCY_DIED
+                return true;
+            default:
+                return false;
         }
     }
 

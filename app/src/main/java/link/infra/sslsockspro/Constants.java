@@ -48,8 +48,13 @@ public class Constants {
 
 
     // log related constants
-    public static final int LOG_LEVEL_DEFAULT = 5;
+    // stunnel "debug" levels: 3 = errors, 4 = warnings, 5 = notice (successful connections),
+    // 6 = info (memory statistics), 7 = debug. Default: only errors and warnings.
+    public static final int LOG_LEVEL_DEFAULT = 4;
+    public static final int LOG_LEVEL_MIN = 3;
+    public static final int LOG_LEVEL_MAX = 7;
     public static final int LOG_LEVEL_OFFSET = 3;
+    public static final String PREF_LOG_LEVEL = "log_level";
     public static final String LOG_NONE = "None";
     public static final String LOG_SHORT = "Short";
     public static final String LOG_ISO = "ISO";

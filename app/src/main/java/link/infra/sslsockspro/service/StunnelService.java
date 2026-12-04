@@ -59,9 +59,10 @@ import androidx.preference.PreferenceManager;
 
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.io.RandomAccessFile;
+import java.nio.channels.FileChannel;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -104,6 +105,8 @@ public class StunnelService extends Service {
     // accumulated in one ever-growing String, which after days of heavy traffic exhausted
     // memory and killed the process. Keep only the last MAX_LOG_LINES lines.
     private static final int MAX_LOG_LINES = 2000;
+    // the stunnel log file is truncated when it grows beyond this size
+    private static final long MAX_LOG_FILE_SIZE = 1024 * 1024;
     private static final long LOG_POST_INTERVAL_MS = 300;
     private final ArrayDeque<String> logLines = new ArrayDeque<>();
     private boolean logDirty = false;
@@ -126,7 +129,7 @@ public class StunnelService extends Service {
         privateIsRunning.postValue(false);
         runningBool = false;
         Context context = getApplicationContext();
-        DiagLog.log(context, "service onCreate (stunnel thread "
+        DiagLog.log(context, DiagLog.NOTICE, "service onCreate (stunnel thread "
                 + (stunnelThreadCreated ? "already running" : "starting") + ")");
         createDummyConfig(context);
         setupDummyConfig(context);
@@ -192,28 +195,27 @@ public class StunnelService extends Service {
         String logFullPath = context.getFilesDir().getAbsoluteFile() + "/" + APP_LOG;
         File log = new File(logFullPath);
         clearLog();
-        DiagLog.log(context, "tunnel started, profile #" + ProfileDB.getPosition());
+        DiagLog.log(context, DiagLog.NOTICE, "tunnel started, profile #" + ProfileDB.getPosition()
+                + ", log level " + DiagLog.getLevel(context));
         // show recent lifecycle history (previous starts, stops, process kills) in the Log tab
         for (String line : DiagLog.tail(context, 50).split("\n")) {
-            if (!line.isEmpty()) {
+            if (!line.isEmpty() && isLineLoggable(line, DiagLog.getLevel(context))) {
                 appendLog(line);
             }
         }
         flushLog();
         startMemStats();
+        // the reader also keeps the log file size bounded, so it runs for encrypted profiles
+        // too; their log lines are not shown, as before
+        final boolean showLog = !ProfileDB.getEncrypted();
         TimerTask task = new TimerTask() {
             public void run() {
-                try {
-                    readInputStream(StunnelService.this, Okio.buffer(Okio.source(log)));
-                } catch (FileNotFoundException e) {
-                    e.printStackTrace();
-                }
+                readLogFile(StunnelService.this, log, showLog);
             }
         };
         Timer timer = new Timer();
-        if (!ProfileDB.getEncrypted()) {
-            timer.schedule(task, STREAM_READER_DELAY);
-        } else {
+        timer.schedule(task, STREAM_READER_DELAY);
+        if (!showLog) {
             setupDummyConfig(context);
         }
     }
@@ -222,7 +224,9 @@ public class StunnelService extends Service {
     public void onTrimMemory(int level) {
         // UI_HIDDEN is sent every time the user leaves the app, it is not memory pressure
         if (level != TRIM_MEMORY_UI_HIDDEN) {
-            DiagLog.log(getApplicationContext(), "onTrimMemory level=" + level
+            int logLevel = (level == TRIM_MEMORY_RUNNING_CRITICAL || level == TRIM_MEMORY_COMPLETE)
+                    ? DiagLog.WARNING : DiagLog.NOTICE;
+            DiagLog.log(getApplicationContext(), logLevel, "onTrimMemory level=" + level
                     + " javaHeapUsed=" + usedHeapKb() + "kB");
         }
         super.onTrimMemory(level);
@@ -230,13 +234,13 @@ public class StunnelService extends Service {
 
     @Override
     public void onLowMemory() {
-        DiagLog.log(getApplicationContext(), "onLowMemory javaHeapUsed=" + usedHeapKb() + "kB");
+        DiagLog.log(getApplicationContext(), DiagLog.WARNING, "onLowMemory javaHeapUsed=" + usedHeapKb() + "kB");
         super.onLowMemory();
     }
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        DiagLog.log(getApplicationContext(), "task removed from recents, service keeps running");
+        DiagLog.log(getApplicationContext(), DiagLog.NOTICE, "task removed from recents, service keeps running");
         super.onTaskRemoved(rootIntent);
     }
 
@@ -270,6 +274,10 @@ public class StunnelService extends Service {
      * size of the stunnel log file. Shown live in the Log tab and stored in diag.log.
      */
     private void logMemStats() {
+        // the timer keeps running so that raising the log level takes effect without restart
+        if (!DiagLog.isLoggable(getApplicationContext(), DiagLog.INFO)) {
+            return;
+        }
         try {
             Runtime rt = Runtime.getRuntime();
             long javaUsed = (rt.totalMemory() - rt.freeMemory()) / 1024;
@@ -306,8 +314,11 @@ public class StunnelService extends Service {
                     + " fds=" + (fds != null ? fds.length : -1)
                     + " stunnelLogFile=" + logFileKb + "kB"
                     + " logLines=" + lines;
-            appendLog(DiagLog.log(getApplicationContext(), msg));
-            flushLog();
+            String line = DiagLog.log(getApplicationContext(), DiagLog.INFO, msg);
+            if (line != null) {
+                appendLog(line);
+                flushLog();
+            }
         } catch (Exception e) {
             Log.e(TAG, "Failed to collect memory stats", e);
         }
@@ -315,7 +326,7 @@ public class StunnelService extends Service {
 
     public void onDestroy() {
         stopMemStats();
-        DiagLog.log(getApplicationContext(), "service onDestroy (tunnel stopped)");
+        DiagLog.log(getApplicationContext(), DiagLog.NOTICE, "service onDestroy (tunnel stopped)");
         setupDummyConfig(getApplicationContext());
         reloadStunnel();
         privateIsRunning.postValue(false);
@@ -348,33 +359,94 @@ public class StunnelService extends Service {
         return null;
     }
 
-    void readInputStream(final StunnelService context, final BufferedSource in) {
+    /**
+     * Follows the stunnel log file, publishing new lines to the Log tab (if showLog), and
+     * keeps the file below MAX_LOG_FILE_SIZE: once everything has been read and the file is
+     * larger than the limit, it is truncated to zero. stunnel writes the tunnel log with
+     * O_APPEND, so its next lines go to the start of the truncated file.
+     */
+    void readLogFile(final StunnelService context, final File file, final boolean showLog) {
         Thread streamReader = new Thread(){
             public void run() {
                 String line;
-                try {
+                try (FileInputStream fis = new FileInputStream(file);
+                     BufferedSource in = Okio.buffer(Okio.source(fis))) {
+                    FileChannel channel = fis.getChannel();
                     while (runningBool) {
                         if ((line = in.readUtf8Line()) != null) {
-                            context.appendLog(line);
+                            if (showLog) {
+                                context.appendLog(line);
+                            }
                         } else {
+                            // at EOF the Okio buffer is empty, so the channel position is
+                            // exactly the amount of the file consumed so far
+                            limitLogFileSize(file, channel);
                             context.flushLog();
                             Thread.sleep(20);
                         }
                     }
                     while ((line = in.readUtf8Line()) != null) {
-                        context.appendLog(line);
+                        if (showLog) {
+                            context.appendLog(line);
+                        }
                     }
                     context.flushLog();
                 } catch (InterruptedException | IOException e) {
                     if (e instanceof InterruptedIOException) {
                         // This is fine, it quit
-                    return;
-                }
+                        return;
+                    }
                     Log.e(TAG, "Error reading stunnel log file: ", e);
                 }
             }
         };
         streamReader.start();
+    }
+
+    private static void limitLogFileSize(File file, FileChannel channel) throws IOException {
+        long size = channel.size();
+        long pos = channel.position();
+        if (size < pos) {
+            // truncated by someone else (e.g. stunnel reopened it with "log = overwrite")
+            channel.position(0);
+        } else if (size > MAX_LOG_FILE_SIZE && size == pos) {
+            try (RandomAccessFile raf = new RandomAccessFile(file, "rw")) {
+                raf.setLength(0);
+            }
+            channel.position(0);
+        }
+    }
+
+    private static final Pattern LOG_LEVEL_PATTERN = Pattern.compile(" LOG([0-7])\\[");
+
+    /** @return false for stunnel-format lines whose level is above maxLevel */
+    static boolean isLineLoggable(String line, int maxLevel) {
+        java.util.regex.Matcher m = LOG_LEVEL_PATTERN.matcher(line);
+        return !m.find() || Integer.parseInt(m.group(1)) <= maxLevel;
+    }
+
+    /**
+     * Saves the log level chosen in the Log tab and, if the tunnel is running, applies it to
+     * stunnel immediately by rewriting the configuration and reloading it (existing
+     * connections are kept). For encrypted profiles the level applies at the next connect,
+     * because the decrypted configuration is not kept on disk.
+     */
+    public static void applyLogLevel(Context context, int level) {
+        if (level == DiagLog.getLevel(context)) {
+            return;
+        }
+        DiagLog.setLevel(context, level);
+        new Thread(() -> {
+            if (runningBool && !ProfileDB.getEncrypted()) {
+                if (setupConfigFile(context)) {
+                    reloadStunnel();
+                }
+            } else {
+                // the idle (dummy) config is regenerated with the new level; the next
+                // connect rewrites the real config and reloads stunnel anyway
+                createDummyConfig(context);
+            }
+        }).start();
     }
 
     public synchronized void appendLog(String value) {
@@ -423,7 +495,7 @@ public class StunnelService extends Service {
         File config = new File(context.getFilesDir().getAbsolutePath() + "/" + SERVICE_DIR + "/" + CONFIG);
         BufferedSink out = Okio.buffer(Okio.sink(config));
         String logConfig =
-                "debug = 5" + "\n" +
+                "debug = " + DiagLog.getLevel(context) + "\n" +
                         "log = append" + "\n" +
                         "output = " + context.getFilesDir().getPath() + "/" + APP_LOG + "\n";
         out.writeUtf8(logConfig + fileContents);
@@ -451,9 +523,9 @@ public class StunnelService extends Service {
                     .replaceAll("[\\s]*" + KEY_ST_OVPN_RUN + "[\\s]*=[\\s]*([a-zA-Z0-9_-]+)[\\s]*","");
             // add lines related to writing the log file
             String logConfig =
-                    // 5 = notice: connections and errors; 7 (debug) produced dozens of lines
-                    // per connection and contributed to the memory exhaustion
-                    "debug = 5" + "\n" +
+                    // level chosen in the Log tab (default 4: errors and warnings only).
+                    // 5 adds a few lines per successful connection, 7 (debug) dozens.
+                    "debug = " + DiagLog.getLevel(context) + "\n" +
                     "log = append" + "\n" +
                     "output = " + context.getFilesDir().getPath() + "/" + APP_LOG + "\n";
             out.writeUtf8(logConfig + stunnelConfig);
@@ -495,7 +567,7 @@ public class StunnelService extends Service {
             out.writeUtf8(
                     "output =" + context.getFilesDir().getPath() + "/" + APP_LOG + "\n" +
                             "log = " + logPolicy + "\n" +
-                            "debug = 5\n" +
+                            "debug = " + DiagLog.getLevel(context) + "\n" +
                             "foreground = yes\n" +
                             "client = yes\n" +
                             "[offline_proxy_tunnel]\n" +

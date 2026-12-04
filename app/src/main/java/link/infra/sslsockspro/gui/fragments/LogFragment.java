@@ -23,7 +23,6 @@
 
 package link.infra.sslsockspro.gui.fragments;
 
-import static link.infra.sslsockspro.Constants.LOG_LEVEL_DEFAULT;
 import static link.infra.sslsockspro.Constants.LOG_LEVEL_OFFSET;
 import static link.infra.sslsockspro.Constants.LOG_SHORT;
 
@@ -47,6 +46,7 @@ import androidx.fragment.app.Fragment;
 
 import link.infra.sslsockspro.R;
 import link.infra.sslsockspro.gui.activities.MainActivity;
+import link.infra.sslsockspro.service.DiagLog;
 import link.infra.sslsockspro.service.StunnelService;
 
 
@@ -59,7 +59,7 @@ public class LogFragment extends Fragment {
 
     private OnLogFragmentInteractionListener mListener;
     String log;
-    int level = LOG_LEVEL_DEFAULT;
+    int level;
     String format = LOG_SHORT;
     public static boolean clearLogsOnNewConnect = true;
 
@@ -91,8 +91,9 @@ public class LogFragment extends Fragment {
     public void onViewCreated(@NonNull View view, @Nullable Bundle savedInstanceState) {
         final TextView logText = view.findViewById(R.id.logtext);
         logText.setMovementMethod(new ScrollingMovementMethod());
+        level = DiagLog.getLevel(requireContext());
         final TextView logLevelView = view.findViewById(R.id.log_level_tv);
-        logLevelView.setText(String.valueOf(LOG_LEVEL_DEFAULT));
+        logLevelView.setText(String.valueOf(level));
         final CheckBox clearLogs = view.findViewById(R.id.clear_logs_connect);
         clearLogs.setChecked(clearLogsOnNewConnect);
         //clearLogs.setVisibility(View.GONE);
@@ -110,7 +111,7 @@ public class LogFragment extends Fragment {
         radioGroup.setOnCheckedChangeListener((group, checkedId) -> mListener.onLogFormatChanged(group,checkedId));
 
         SeekBar seekBar = view.findViewById(R.id.log_level_seekbar);
-        seekBar.setProgress(LOG_LEVEL_DEFAULT - LOG_LEVEL_OFFSET);
+        seekBar.setProgress(level - LOG_LEVEL_OFFSET);
 
         seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
@@ -118,7 +119,9 @@ public class LogFragment extends Fragment {
                     SeekBar seekBar, int progress,
                     boolean fromUser) {
                 logLevelView.setText(String.valueOf(progress + LOG_LEVEL_OFFSET));
-                mListener.onLogLevelChanged(progress + LOG_LEVEL_OFFSET);
+                if (fromUser && mListener != null) {
+                    mListener.onLogLevelChanged(progress + LOG_LEVEL_OFFSET);
+                }
             }
 
             @Override

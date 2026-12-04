@@ -35,7 +35,6 @@ import static link.infra.sslsockspro.Constants.APP_LOG;
 import static link.infra.sslsockspro.Constants.EXT_CONF;
 import static link.infra.sslsockspro.Constants.LAST_SELECTED_PROFILE;
 import static link.infra.sslsockspro.Constants.LOG_ISO;
-import static link.infra.sslsockspro.Constants.LOG_LEVEL_DEFAULT;
 import static link.infra.sslsockspro.Constants.LOG_NONE;
 import static link.infra.sslsockspro.Constants.LOG_SHORT;
 import static link.infra.sslsockspro.Constants.PROFILES_DIR;
@@ -176,6 +175,8 @@ public class MainActivity extends AppCompatActivity
 
         ViewPager2 viewPager = findViewById(R.id.container);
         viewPager.setAdapter(new SectionsPagerAdapter(this));
+        // switch tabs only by tapping them: swiping conflicted with the log level slider
+        viewPager.setUserInputEnabled(false);
 
         TabLayout tabLayout = findViewById(R.id.tabs);
         String[] tabNames = getResources().getStringArray(R.array.tabs_array);
@@ -194,7 +195,7 @@ public class MainActivity extends AppCompatActivity
 //        ProfileDB.setLastSelectedPosition(prefs.getInt(LAST_SELECTED_PROFILE,-1));
         ProfileDB.setPosition(prefs.getInt(LAST_SELECTED_PROFILE,-1));
         DiagLog.recordExitReasons(getApplicationContext());
-        DiagLog.log(getApplicationContext(), "app started, profiles=" + ProfileDB.getSize()
+        DiagLog.log(getApplicationContext(), DiagLog.NOTICE, "app started, profiles=" + ProfileDB.getSize()
                 + " savedSelection=" + ProfileDB.getPosition()
                 + " tunnelRunning=" + StunnelService.isRunningBool());
         ensureValidProfileSelection();
@@ -217,7 +218,7 @@ public class MainActivity extends AppCompatActivity
         });
 
         logFormatPrivate.postValue(LOG_SHORT);
-        logLevelPrivate.postValue(LOG_LEVEL_DEFAULT);
+        logLevelPrivate.postValue(DiagLog.getLevel(getApplicationContext()));
 
         // Create the NotificationChannel, but only on API 26+ because
         // the NotificationChannel class is new and not in the support library
@@ -320,6 +321,8 @@ public class MainActivity extends AppCompatActivity
 
                         @Override
                         public void onLogLevelChanged(int position) {
+                            // the level is applied to stunnel itself, not only used as a filter
+                            StunnelService.applyLogLevel(getApplicationContext(), position);
                             setLogLevel(position);
                         }
                         ;
@@ -461,7 +464,7 @@ public class MainActivity extends AppCompatActivity
         if (size == 0) {
             pos = -1;
         } else if (pos < 0 || pos >= size) {
-            DiagLog.log(getApplicationContext(), "invalid profile selection " + pos
+            DiagLog.log(getApplicationContext(), DiagLog.WARNING, "invalid profile selection " + pos
                     + " (profiles=" + size + "), selecting profile #0");
             pos = 0;
         }
@@ -476,7 +479,7 @@ public class MainActivity extends AppCompatActivity
         ensureValidProfileSelection();
         if (ProfileDB.getPosition() == -1) {
             // nothing to start: do not leave the UI stuck in the "starting" state
-            DiagLog.log(getApplicationContext(), "start requested but no profile is selected");
+            DiagLog.log(getApplicationContext(), DiagLog.WARNING, "start requested but no profile is selected");
             togglePrivate.postValue(false);
             return;
         }
